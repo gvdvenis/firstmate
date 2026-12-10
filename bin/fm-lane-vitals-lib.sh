@@ -36,9 +36,10 @@
 #   keyboard, or controller) is never the system battery.
 #
 # fm_lane_vitals_windows_host
-#   Prints "avail_gb total_gb commit_pct cpu_pct cores power" for the Windows
-#   host (power is ac, battery, or - when the host has no battery) from one
-#   powershell.exe CIM query (Win32_PerfFormattedData_PerfOS_Memory,
+#   Prints "avail_gb total_gb commit_pct cpu_pct cores power vm_gb" for the
+#   Windows host (power is ac, battery, or - when the host has no battery;
+#   vm_gb is the vmmemWSL working set, or - when no such process is readable)
+#   from one powershell.exe Get-Process and CIM query (Win32_PerfFormattedData_PerfOS_Memory,
 #   Win32_OperatingSystem, Win32_Processor, Win32_ComputerSystem,
 #   Win32_Battery), bounded to 5 s, with stdin closed because powershell.exe
 #   otherwise consumes its caller's input. It serves WSL2 through interop and
@@ -202,14 +203,14 @@ fm_lane_vitals_windows_host() {
     return 1
   fi
   # One line: AvailableMBytes TotalVisibleMemorySize(KB) PercentCommittedBytesInUse
-  # LoadPercentage NumberOfLogicalProcessors power (ac|battery|-).
+  # LoadPercentage NumberOfLogicalProcessors power (ac|battery|-) vmmemWSL(MB|-).
   # Win32_Battery.BatteryStatus 1, 4, 5 discharge; 2, 3, 6-9, 11 run on AC.
   # shellcheck disable=SC2016 # a PowerShell program: its $names are PowerShell variables.
   out=$(fm_run_timed 5 "$ps" -NoProfile -NonInteractive -Command \
-    '$m=Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory; $o=Get-CimInstance Win32_OperatingSystem; $c=(Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average; $n=(Get-CimInstance Win32_ComputerSystem).NumberOfLogicalProcessors; $b=Get-CimInstance Win32_Battery | Select-Object -First 1; $p="-"; if ($b) { if (@(1,4,5) -contains $b.BatteryStatus) { $p="battery" } elseif (@(2,3,6,7,8,9,11) -contains $b.BatteryStatus) { $p="ac" } }; "{0} {1} {2} {3} {4} {5}" -f $m.AvailableMBytes,$o.TotalVisibleMemorySize,$m.PercentCommittedBytesInUse,[int]$c,[int]$n,$p' \
+    '$m=Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory; $o=Get-CimInstance Win32_OperatingSystem; $c=(Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average; $n=(Get-CimInstance Win32_ComputerSystem).NumberOfLogicalProcessors; $b=Get-CimInstance Win32_Battery | Select-Object -First 1; $p="-"; if ($b) { if (@(1,4,5) -contains $b.BatteryStatus) { $p="battery" } elseif (@(2,3,6,7,8,9,11) -contains $b.BatteryStatus) { $p="ac" } }; $w=(Get-Process -Name vmmemWSL -ErrorAction SilentlyContinue | Measure-Object -Property WorkingSet64 -Sum).Sum; $v="-"; if ($w) { $v=[long]($w/1MB) }; "{0} {1} {2} {3} {4} {5} {6}" -f $m.AvailableMBytes,$o.TotalVisibleMemorySize,$m.PercentCommittedBytesInUse,[int]$c,[int]$n,$p,$v' \
     </dev/null 2>/dev/null | tr -d '\r' | tail -1) || return 1
-  printf '%s\n' "$out" | awk 'NF == 6 && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ && $5 ~ /^[0-9]+$/ && $6 ~ /^(ac|battery|-)$/ {
-    printf "%.2f %.2f %d %d %d %s\n", $1 / 1024, $2 / 1048576, $3, $4, $5, $6; ok = 1 } END { exit !ok }'
+  printf '%s\n' "$out" | awk 'NF == 7 && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ && $4 ~ /^[0-9]+$/ && $5 ~ /^[0-9]+$/ && $6 ~ /^(ac|battery|-)$/ && $7 ~ /^([0-9]+|-)$/ {
+    printf "%.2f %.2f %d %d %d %s %s\n", $1 / 1024, $2 / 1048576, $3, $4, $5, $6, ($7 == "-" ? "-" : sprintf("%.2f", $7 / 1024)); ok = 1 } END { exit !ok }'
 }
 
 fm_lane_vitals_processes() {  # <os> <out-file>

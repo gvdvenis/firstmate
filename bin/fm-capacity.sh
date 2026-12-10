@@ -184,9 +184,12 @@
 #                     pressure level >= 2, reopens at 1
 #     swap            swap-in >= 100 pages/s since the last publish; reopens < 10
 #     io              Linux PSI io full avg10 >= 20; reopens avg60 < 10
-#     host-memory     WSL: Windows available under the larger of 10% of host
-#                     RAM and 2 GB, or commit >= 95%; reopens 1 GB above it
-#                     and under 90%
+#     host-memory     WSL: room under the larger of 10% of host RAM and 2 GB,
+#                     or commit >= 95%; reopens 1 GB above it and under 90%.
+#                     Room is Windows available plus the memory the VM holds
+#                     but has freed (vmmemWSL working set minus Linux
+#                     MemTotal - MemAvailable, between 0 and MemAvailable);
+#                     an unreadable working set adds nothing
 #     thermal         macOS CPU speed limit under 100 or a recorded warning
 #     battery         on battery (under WSL2 the Windows host's reading when
 #                     Linux has none; unknown power is never judged)
@@ -209,7 +212,8 @@
 #   mem_some10, mem_some60, mem_full10, io_full10, io_full60}, swapin_total,
 #   swap_in_pps, vm_pressure_level, thermal, battery_pct, on_ac, wsl, windows,
 #   host {avail_gb, total_gb, commit_pct, cpu_pct, cores, on_ac, age_s} | null
-#   (the Windows host view, inside WSL and on native Windows), gpu [{name,
+#   (the Windows host view, inside WSL and on native Windows; inside WSL also
+#   vm_free_gb, the host-memory gate's VM-held free memory, when readable), gpu [{name,
 #   util_pct, mem_used_gb, mem_total_gb}]}, gates [{name, state
 #   open|closed|unknown, since_epoch, clear_count}], and reclaim [{id, class,
 #   idle_s, mem_gb, cpu_pct, evidence[], next cleanup|recover|retire-pane|
@@ -687,7 +691,7 @@ auto_lane_rows() {
   done
 }
 
-# auto_host_view: print "avail total commit cpu cores power age" for the
+# auto_host_view: print "avail total commit cpu cores power vm_gb age" for the
 # Windows host. --publish always queries live and rewrites the cache; every
 # other mode reads the cache while it is fresh, else queries live once.
 auto_host_view() {
@@ -695,7 +699,7 @@ auto_host_view() {
   if [ "$mode" != publish ] && [ -f "$HOST_CACHE" ] && IFS= read -r line < "$HOST_CACHE" 2>/dev/null; then
     epoch=${line%% *} rest=${line#* }
     if is_uint "$epoch" && [ "$epoch" -le "$now" ] && [ $((now - epoch)) -le "$HOST_CACHE_MAX_AGE" ] &&
-      [ "$(printf '%s\n' "$rest" | awk '{print NF}')" = 6 ]; then
+      [ "$(printf '%s\n' "$rest" | awk '{print NF}')" = 7 ]; then
       printf '%s %s\n' "$rest" $((now - epoch))
       return 0
     fi
@@ -725,9 +729,13 @@ def dur: if . == null then "?" elif . >= 86400 then "\(. / 86400 | floor)d" elif
 | ($disks_tsv | rows | map({label: .[0], free_gb: (.[1] | num)}) | map(select(.free_gb != null))) as $disks
 | ($gpu_tsv | rows | map({name: .[0], util_pct: (.[1] | num), mem_used_gb: (.[2] | num), mem_total_gb: (.[3] | num)})) as $gpu
 | ($host_tsv | split(" ") | map(select(. != ""))) as $hv
-| (if ($hv | length) == 7 then {avail_gb: ($hv[0] | num | n2), total_gb: ($hv[1] | num | n2), commit_pct: ($hv[2] | num | n2),
+| (if ($hv | length) == 8 then {avail_gb: ($hv[0] | num | n2), total_gb: ($hv[1] | num | n2), commit_pct: ($hv[2] | num | n2),
     cpu_pct: ($hv[3] | num | n2), cores: ($hv[4] | num), on_ac: (if $hv[5] == "ac" then true elif $hv[5] == "battery" then false else null end),
-    age_s: ($hv[6] | num | n2)} else null end) as $h
+    age_s: ($hv[7] | num | n2)} else null end) as $h
+# Windows still counts memory the VM has freed as used: the vmmemWSL working set
+# beyond what Linux uses is room, never more than Linux MemAvailable.
+| (if $vit.wsl and $h != null and ($hv[6] | num) != null and $vit.vm_avail != null
+   then ([([($hv[6] | num) - ($vit.vm_total - $vit.vm_avail), 0] | max), $vit.vm_avail] | min | r2) else null end) as $vm_free
 | (if ($prev_ledger | type) == "object" and $prev_ledger.schema == "fm-lane-footprint.v1" then $prev_ledger
    else {lanes: {}, history: []} end) as $pl
 | (if ($prev_doc | type) == "object" and (($prev_doc.cap.mode // "") == "auto") then $prev_doc else null end) as $pa
@@ -831,9 +839,12 @@ def dur: if . == null then "?" elif . >= 86400 then "\(. / 86400 | floor)d" elif
       gate("io"; $vit.psi_io10 >= 20; (($vit.psi_io60 // $vit.psi_io10) < 10); "io stall \($vit.psi_io10)%") end),
     (if $vit.wsl | not then empty elif $h == null or $h.avail_gb == null then gate("host-memory"; null; false; "Windows host unreadable")
      else ([(($h.total_gb // 0) * 0.10), 2] | max | r2) as $hmin
-      | gate("host-memory"; ($h.avail_gb < $hmin or ($h.commit_pct // 0) >= 95);
-          ($h.avail_gb >= $hmin + 1 and ($h.commit_pct // 0) < 90);
-          "Windows host \($h.avail_gb | n2) GB available of \($h.total_gb | n2), \($h.commit_pct)% committed, \($hmin) GB kept") end),
+      | ($h.avail_gb + ($vm_free // 0)) as $room
+      | gate("host-memory"; ($room < $hmin or ($h.commit_pct // 0) >= 95);
+          ($room >= $hmin + 1 and ($h.commit_pct // 0) < 90);
+          "Windows host \($h.avail_gb | n2) GB available + " +
+          (if $vm_free == null then "0 GB (vmmemWSL size unreadable)" else "\($vm_free | n2) GB free inside the WSL VM" end) +
+          " = \($room | n2) GB of \($h.total_gb | n2), \($h.commit_pct)% committed, \($hmin) GB kept") end),
     (if $vit.thermal == null then held("thermal"; "thermal state unreadable") else gate("thermal"; $vit.thermal == "limited"; $vit.thermal == "ok"; "thermal \($vit.thermal)") end),
     (if $on_ac == null then held("battery"; "power source unreadable") else
       gate("battery"; $on_ac == false; $on_ac == true;
@@ -893,7 +904,7 @@ def dur: if . == null then "?" elif . >= 86400 then "\(. / 86400 | floor)d" elif
              mem_full10: $vit.psi_memfull10, io_full10: $vit.psi_io10, io_full60: $vit.psi_io60},
            swapin_total: $vit.swapin, swap_in_pps: $swap_rate, vm_pressure_level: $vit.vmpress, thermal: $vit.thermal,
            battery_pct: $vit.battery_pct, on_ac: $on_ac, wsl: $vit.wsl, windows: $vit.windows,
-           host: (if $vit.wsl or $vit.windows then ($h // {avail_gb: null, total_gb: null, commit_pct: null, cpu_pct: null, cores: null, on_ac: null, age_s: null}) else null end),
+           host: (if $vit.wsl or $vit.windows then ($h // {avail_gb: null, total_gb: null, commit_pct: null, cpu_pct: null, cores: null, on_ac: null, age_s: null}) + (if $vm_free == null then {} else {vm_free_gb: $vm_free} end) else null end),
            gpu: $gpu},
          gates: ($gates | map(del(.what))),
          reclaim: $reclaim}}'
@@ -1043,12 +1054,14 @@ auto_budget() {
   vit=$(jq -cn --arg load5 "$LV_LOAD5" --arg c10 "$LV_PSI_CPU10" --arg m10 "$LV_PSI_MEM10" --arg m60 "$LV_PSI_MEM60" \
     --arg mf10 "$LV_PSI_MEMFULL10" --arg io10 "$LV_PSI_IO10" --arg io60 "$LV_PSI_IO60" --arg swapin "$LV_SWAPIN" \
     --arg vmpress "$LV_VMPRESS" --arg ac "$LV_ON_AC" --arg batt "$LV_BATT_PCT" --arg thermal "$LV_THERMAL" --arg wsl "$LV_WSL" \
-    --arg windows "$windows" '
+    --arg windows "$windows" \
+    --arg vm_avail "$probe_avail_gb" --arg vm_total "$probe_total_gb" '
     def num: if . == "" then null else (tonumber * 100 + 0.5 | floor) / 100 end;
     {load5: ($load5 | num), psi_cpu10: ($c10 | num), psi_mem10: ($m10 | num), psi_mem60: ($m60 | num),
      psi_memfull10: ($mf10 | num), psi_io10: ($io10 | num), psi_io60: ($io60 | num), swapin: ($swapin | num),
      vmpress: ($vmpress | num), on_ac: (if $ac == "" then null else $ac == "true" end), battery_pct: ($batt | num),
-     thermal: (if $thermal == "" then null else $thermal end), wsl: ($wsl == "1"), windows: ($windows == "1")}')
+     thermal: (if $thermal == "" then null else $thermal end), wsl: ($wsl == "1"), windows: ($windows == "1"),
+     vm_avail: ($vm_avail | num), vm_total: ($vm_total | num)}')
 
   out=$(jq -cn --argjson now "$now" --rawfile lanes_tsv "$tmp/lanes" --rawfile attr_tsv "$tmp/attr" \
     --rawfile disks_tsv "$tmp/disks" --arg gpu_tsv "$LV_GPU" --arg host_tsv "$host" \

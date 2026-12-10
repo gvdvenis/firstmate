@@ -422,17 +422,17 @@ test_wsl_host_view_closes_admission() {
   home=$(make_home wsl)
   fakebin=$(make_wsl_probes "$TMP_ROOT/p-wsl")
   proc="$TMP_ROOT/p-wsl/proc"
-  set_host "$fakebin" "2135 32614400 88 51 16 -"
+  set_host "$fakebin" "2135 32614400 88 51 16 - -"
   printf 'auto\n' > "$home/config/lane-capacity"
   out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" FM_PROC_ROOT_OVERRIDE="$proc" "$CAPACITY" 2>&1)
   assert_contains "$out" 'free_lanes=0 reason=host-memory ' "a starved Windows host must close admission while WSL has room"
   out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" FM_PROC_ROOT_OVERRIDE="$proc" "$CAPACITY" --json 2>/dev/null |
     jq -c '[.vitals.wsl, .vitals.windows, .vitals.host.avail_gb, .vitals.host.commit_pct, .budget.by.memory, .budget.by.cpu]')
   assert_equals '[true,false,2.08,88,6,5]' "$out" "WSL memory must decide the budget, with the Windows CPU share in the load"
-  printf '#!/usr/bin/env bash\nprintf "20480 32614400 60 10 16 -\\r\\n"\n' > "$fakebin/powershell.exe"
+  printf '#!/usr/bin/env bash\nprintf "20480 32614400 60 10 16 - -\\r\\n"\n' > "$fakebin/powershell.exe"
   PATH="$fakebin:$BASE_PATH" FM_HOME="$home" FM_PROC_ROOT_OVERRIDE="$proc" FM_LANE_CAPACITY_PUBLISH_INTERVAL=0 "$CAPACITY" --publish >/dev/null 2>&1
   assert_present "$home/state/.lane-vitals-host" "--publish must cache the Windows host view"
-  printf '#!/usr/bin/env bash\nprintf "2135 32614400 88 51 16 -\\r\\n"\n' > "$fakebin/powershell.exe"
+  printf '#!/usr/bin/env bash\nprintf "2135 32614400 88 51 16 - -\\r\\n"\n' > "$fakebin/powershell.exe"
   PATH="$fakebin:$BASE_PATH" FM_HOME="$home" FM_PROC_ROOT_OVERRIDE="$proc" FM_LANE_CAPACITY_PUBLISH_INTERVAL=0 "$CAPACITY" --publish >/dev/null 2>&1
   assert_equals '[2.08,0,"closed"]' "$(jq -c '[.vitals.host.avail_gb, .vitals.host.age_s, (.gates[] | select(.name == "host-memory") | .state)]' "$home/state/lane-capacity.json")" \
     "--publish must query the host live rather than reuse the cached view"
@@ -441,7 +441,7 @@ test_wsl_host_view_closes_admission() {
   assert_equals '[2.08,"closed"]' "$out" "a fresh cached host view must stand in for a failed query outside --publish"
   # WSL2 has no power_supply of its own, so the Windows host's power reading closes the battery gate.
   mkdir -p "$TMP_ROOT/p-wsl/sys-empty"
-  printf '#!/usr/bin/env bash\nprintf "20480 32614400 60 10 16 battery\\r\\n"\n' > "$fakebin/powershell.exe"
+  printf '#!/usr/bin/env bash\nprintf "20480 32614400 60 10 16 battery -\\r\\n"\n' > "$fakebin/powershell.exe"
   rm -f "$home/state/.lane-vitals-host" "$home/state/lane-capacity.json"
   out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" FM_PROC_ROOT_OVERRIDE="$proc" FM_SYS_ROOT_OVERRIDE="$TMP_ROOT/p-wsl/sys-empty" "$CAPACITY" --json 2>/dev/null |
     jq -c '[.vitals.on_ac, (.gates[] | select(.name == "battery") | .state), .verdict.admit]')
@@ -452,6 +452,29 @@ test_wsl_host_view_closes_admission() {
     jq -c '[(.gates[] | select(.name == "host-memory") | .state), .budget.notes, .verdict.admit]')
   assert_equals '["unknown",["Windows host view unavailable"],true]' "$out" "an unreadable host must be unknown, noted, and not judged"
   pass "inside WSL the Windows host view can only close admission, including on battery, --publish reads it live, and the cache serves the other modes"
+}
+
+# Windows keeps the VM's freed pages as used: the gate counts the vmmemWSL
+# working set beyond Linux's own use (9 GB of the fixture VM's 24) as room.
+test_wsl_vm_free_memory_counts_for_the_host_gate() {
+  local home fakebin proc
+  home=$(make_home wsl-vm)
+  fakebin=$(make_wsl_probes "$TMP_ROOT/p-wsl-vm")
+  proc="$TMP_ROOT/p-wsl-vm/proc"
+  printf 'auto\n' > "$home/config/lane-capacity"
+  gate_of() { # <host line> -> [state, Windows available, VM free, verdict reasons]
+    set_host "$fakebin" "$1"
+    rm -f "$home/state/.lane-vitals-host" "$home/state/lane-capacity.json"
+    PATH="$fakebin:$BASE_PATH" FM_HOME="$home" FM_PROC_ROOT_OVERRIDE="$proc" "$CAPACITY" --json 2>/dev/null |
+      jq -c '[(.gates[] | select(.name == "host-memory") | .state), .vitals.host.avail_gb, .vitals.host.vm_free_gb, .verdict.reasons]'
+  }
+  assert_equals '["open",2.08,6,[]]' "$(gate_of "2135 32614400 88 51 16 - 15360" | jq -c '.[3] |= map(select(startswith("host-memory")))')" \
+    "memory free inside the VM must open the gate and publish both figures"
+  assert_contains "$(gate_of "2135 32614400 88 51 16 - 9216")" '["closed",2.08,0,["host-memory: Windows host 2.08 GB available + 0 GB free inside the WSL VM = 2.08 GB of 31.1, 88% committed' \
+    "both low must stay closed and the reason must show both figures"
+  assert_contains "$(gate_of "2135 32614400 95 51 16 - 15360")" '["closed",' "commit at 95% must close regardless"
+  assert_contains "$(gate_of "2135 32614400 88 51 16 - 40960")" '["open",2.08,15,' "the credit must not exceed Linux MemAvailable"
+  pass "the WSL host-memory gate counts memory free inside the VM, bounded, and keeps the commit rule"
 }
 
 # A gate that was closed holds while its reading cannot be taken: the Windows
@@ -465,7 +488,7 @@ test_unknown_reading_holds_a_closed_gate() {
   printf 'auto\n' > "$home/config/lane-capacity"
   pub() { PATH="$fakebin:$BASE_PATH" FM_HOME="$home" FM_PROC_ROOT_OVERRIDE="$proc" FM_LANE_CAPACITY_PUBLISH_INTERVAL=0 "$CAPACITY" --publish >/dev/null 2>&1; }
   gate() { jq -c '[(.gates[] | select(.name == "host-memory") | .state, .clear_count), .verdict.admit, .verdict.free_lanes]' "$home/state/lane-capacity.json"; }
-  set_host "$fakebin" "2135 32614400 88 51 16 -"
+  set_host "$fakebin" "2135 32614400 88 51 16 - -"
   pub
   assert_equals '["closed",0,false,0]' "$(gate)" "a starved Windows host must close the host-memory gate"
   set_host "$fakebin" fail
@@ -476,14 +499,14 @@ test_unknown_reading_holds_a_closed_gate() {
       "the held gate must say the host is unreadable"
     assert_contains "$(jq -r '.budget.notes[]' "$home/state/lane-capacity.json")" 'Windows host view unavailable' "the unreadable host must be noted"
   done
-  set_host "$fakebin" "20480 32614400 60 10 16 -"
+  set_host "$fakebin" "20480 32614400 60 10 16 - -"
   pub
   assert_equals '["closed",1,false,0]' "$(gate)" "the first real clean reading must count 1 of 3, not reopen"
   assert_contains "$(jq -r '.verdict.reasons[]' "$home/state/lane-capacity.json")" '(clearing 1 of 3)' "the reason must show the reopen count"
   set_host "$fakebin" fail
   pub
   assert_equals '["closed",1,false,0]' "$(gate)" "an unreadable host while clearing must hold the clean count, not reset or advance it"
-  set_host "$fakebin" "20480 32614400 60 10 16 -"
+  set_host "$fakebin" "20480 32614400 60 10 16 - -"
   pub
   pub
   assert_equals '["open",0,true,2]' "$(gate)" "two more clean readings must reopen the gate with damped growth"
@@ -495,7 +518,7 @@ test_unknown_reading_holds_a_closed_gate() {
   bpub() { PATH="$fakebin:$BASE_PATH" FM_HOME="$home" FM_PROC_ROOT_OVERRIDE="$proc" FM_SYS_ROOT_OVERRIDE="$TMP_ROOT/p-wsl-hold/sys-empty" FM_LANE_CAPACITY_PUBLISH_INTERVAL=0 "$CAPACITY" --publish >/dev/null 2>&1; }
   bgate() { jq -c '[(.gates | map(select(.name == "battery")) | .[0] | if . == null then "omitted" else .state, .clear_count end), .vitals.on_ac, .verdict.admit, .verdict.free_lanes]' "$home/state/lane-capacity.json"; }
   rm -f "$home/state/lane-capacity.json" "$home/state/.lane-vitals-host"
-  set_host "$fakebin" "20480 32614400 60 10 16 battery"
+  set_host "$fakebin" "20480 32614400 60 10 16 battery -"
   bpub
   assert_equals '["closed",0,false,false,0]' "$(bgate)" "a Windows host on battery must close the battery gate"
   set_host "$fakebin" fail
@@ -504,7 +527,7 @@ test_unknown_reading_holds_a_closed_gate() {
     assert_equals '["closed",0,null,false,0]' "$(bgate)" "an unreadable power source must hold the closed battery gate through publish $i"
     assert_contains "$(jq -r '.verdict.reasons[]' "$home/state/lane-capacity.json")" 'battery: power source unreadable' "the held gate must say power is unreadable"
   done
-  set_host "$fakebin" "20480 32614400 60 10 16 ac"
+  set_host "$fakebin" "20480 32614400 60 10 16 ac -"
   bpub
   assert_equals '["closed",1,true,false,0]' "$(bgate)" "the first real AC reading must count 1 of 3"
   set_host "$fakebin" fail
@@ -525,7 +548,7 @@ test_closed_gate_survives_a_stale_publish() {
   fakebin=$(make_wsl_probes "$TMP_ROOT/p-wsl-stale")
   proc="$TMP_ROOT/p-wsl-stale/proc"
   printf 'auto\nadmit-spawns\n' > "$home/config/lane-capacity"
-  set_host "$fakebin" "2135 32614400 88 51 16 -"
+  set_host "$fakebin" "2135 32614400 88 51 16 - -"
   PATH="$fakebin:$BASE_PATH" FM_HOME="$home" FM_PROC_ROOT_OVERRIDE="$proc" FM_LANE_CAPACITY_PUBLISH_INTERVAL=0 "$CAPACITY" --publish >/dev/null 2>&1
   assert_equals '"closed"' "$(jq -c '.gates[] | select(.name == "host-memory") | .state' "$home/state/lane-capacity.json")" \
     "a starved Windows host must close the host-memory gate"
@@ -561,7 +584,7 @@ test_native_windows_reads_the_host_view() {
 echo "Filesystem 1024-blocks Used Available Capacity Mounted on"
 echo "C: 999999999 1 104857600 1% /c"
 SH
-  printf '#!/usr/bin/env bash\nprintf "8192 33554432 40 25 16 ac\\r\\n"\n' > "$fakebin/powershell.exe"
+  printf '#!/usr/bin/env bash\nprintf "8192 33554432 40 25 16 ac -\\r\\n"\n' > "$fakebin/powershell.exe"
   chmod +x "$fakebin"/*
   printf 'auto\n' > "$home/config/lane-capacity"
   out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" FM_PROC_ROOT_OVERRIDE="$proc" "$CAPACITY" 2>&1)
@@ -570,7 +593,7 @@ SH
   out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" FM_PROC_ROOT_OVERRIDE="$proc" "$CAPACITY" --json 2>/dev/null |
     jq -c '[.vitals.windows, .vitals.wsl, .vitals.host.cores, .vitals.on_ac, .budget.by.memory, .budget.by.cpu, .budget.binding, ([.gates[].name] | index("host-memory"))]')
   assert_equals '[true,false,16,true,2,9,"memory",null]' "$out" "the host view must be the budget's probe, with no WSL host-memory gate"
-  printf '#!/usr/bin/env bash\nprintf "8192 33554432 40 25 16 battery\\r\\n"\n' > "$fakebin/powershell.exe"
+  printf '#!/usr/bin/env bash\nprintf "8192 33554432 40 25 16 battery -\\r\\n"\n' > "$fakebin/powershell.exe"
   out=$(PATH="$fakebin:$BASE_PATH" FM_HOME="$home" FM_PROC_ROOT_OVERRIDE="$proc" "$CAPACITY" 2>&1)
   assert_contains "$out" 'free_lanes=0 reason=battery ' "the host view's power must drive the battery gate"
   printf '#!/usr/bin/env bash\nexit 1\n' > "$fakebin/powershell.exe"
@@ -747,6 +770,7 @@ test_learned_footprint
 test_publish_writes_ledger_and_history
 test_reclaim_ranks_idle_lanes
 test_wsl_host_view_closes_admission
+test_wsl_vm_free_memory_counts_for_the_host_gate
 test_unknown_reading_holds_a_closed_gate
 test_closed_gate_survives_a_stale_publish
 test_native_windows_reads_the_host_view
