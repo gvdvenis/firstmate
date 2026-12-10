@@ -157,12 +157,12 @@ SH
 #!/usr/bin/env bash
 # Prove stdin is closed: a probe that let powershell.exe read it would hang here.
 if read -r -t 1 _; then echo "stdin was open" >&2; exit 9; fi
-printf '2135 32614400 88 51 16 battery\r\n'
+printf '2135 32614400 88 51 16 battery 10240\r\n'
 SH
   chmod +x "$fakebin"/*
   out=$(printf 'caller input\n' | lv "$fakebin" "$TMP_ROOT/gpu/proc" /nonexistent 'fm_lane_vitals_probe Linux; printf "%s\n" "$LV_GPU"; fm_lane_vitals_windows_host')
   assert_equals "NVIDIA GeForce RTX 5070 Ti	7	1.70	15.92
-2.08 31.10 88 51 16 battery" "$out" "the GPU line and the Windows host view must parse"
+2.08 31.10 88 51 16 battery 10.00" "$out" "the GPU line and the Windows host view must parse"
   out=$(lv "$fakebin" "$TMP_ROOT/gpu/proc" /nonexistent 'fm_lane_vitals_probe Linux 0; printf "[%s]\n" "$LV_GPU"')
   assert_equals "[]" "$out" "a gpu argument of 0 must skip the GPU probe"
   out=$(lv "$fakebin" "$TMP_ROOT/gpu/proc" /nonexistent 'fm_lane_vitals_probe MINGW64_NT-10.0-26100; printf "%s|%s\n" "$LV_WINDOWS" "$LV_WSL"; fm_lane_vitals_probe Linux; printf "%s\n" "$LV_WINDOWS"')
